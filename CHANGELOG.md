@@ -20,6 +20,7 @@ Major stability, MIDI timing, and outboard hardware sequencing hardening release
 
 ### Flash Persistence & UI / LEDs
 - **CRC-16/CCITT flash integrity (`LSQA`):** Verifies payload length and CRC-16 before applying any saved state (backward-compatible with v2–v9 saves). Setup refuses to save while playing (red LED) to avoid 50 ms live sync stalls, and flashes amber if >1 KB overflow drops excess patterns.
+- **Eliminated LED matrix flicker/shimmer:** Assigned the HAL's 6-bit BCM LED interrupts (`TIM3` + SPI2 DMA) exclusive NVIC priority 0 above `TIM4` and I/O ISRs so `app_timer_event()` and MIDI/USB traffic can no longer stretch 1.7–12 µs BCM bit-planes, and removed remaining pure bit-0 (`value = 1`) dim LED states.
 - **UI & LED fixes:** Fixed Note Scale-mode root highlights when transposed; eliminated phantom last-step white flash on Play and 1-tick-early metronome flash; added duplicate Note-mode pad refcounting, multi-button Fill/Track/Step hold fixes, Shift-release abort for Shift+Setup reset, and complete `total_reset()`.
 - **RAM & Flash safety:** Moved the 128-colour palette to Flash and packed User mode state (net −252 B RAM, 2.4 KB stack margin); tightened linker & `hextosyx.py` bounds to protect the 1 KB user flash page.
 

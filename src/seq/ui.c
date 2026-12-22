@@ -419,7 +419,7 @@ static void step_color(u8 step, u8 *r, u8 *g, u8 *b)
     {
         u8 velocity = seq_engine_note_velocity(s_selected_track, step,
                                                track->cursor_note);
-        u8 v = velocity ? 4 : 1;
+        u8 v = velocity ? 4 : 0;
 
         *r = v; *g = v; *b = v;
         return;
@@ -472,7 +472,7 @@ static void drum_color(u8 pad, u8 *r, u8 *g, u8 *b)
         }
         else
         {
-            *r = 3; *g = 1;
+            *r = 4; *g = 0;
         }
         return;
     }
@@ -524,7 +524,7 @@ static void vel_color(u8 level, u8 *r, u8 *g, u8 *b)
         // gradient: brighter pad = louder level. White in fixed mode; red
         // when dynamic (hit-strength) mode is on - red is the "recording
         // dynamics" colour, distinct from every track colour
-        u8 v = 2 + level;
+        u8 v = (u8)(3 + level);
 
         if (s_current_velocity == 0)
         {
@@ -572,7 +572,7 @@ static void overlay_color(u8 index, u8 *r, u8 *g, u8 *b)
         }
         else
         {
-            *r = 1; *g = 1; *b = 1;
+            *r = 0; *g = 0; *b = 0;
         }
         return;
     }
@@ -1048,7 +1048,7 @@ static void target_color(u8 index, u8 *r, u8 *g, u8 *b)
 
         if (g_seq.track[t].muted)
         {
-            *r = 1; *g = 1; *b = 1;                 // muted = dark
+            *r = 0; *g = 0; *b = 0;                 // muted = dark
         }
         else
         {
@@ -1135,7 +1135,7 @@ static void target_color(u8 index, u8 *r, u8 *g, u8 *b)
 
         case BTN_SESSION:
             if (s_mode == MODE_SESSION) { *g = 50; *b = 15; }
-            else                        { *g = 5;  *b = 1;  }
+            else                        { *g = 6;  *b = 2;  }
             break;
 
         case BTN_NOTE:

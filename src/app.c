@@ -53,6 +53,9 @@ void app_init(const u16 *adc_raw)
 {
     u32 irq = seq_irq_lock();
 
+    // give the HAL's LED BCM scanner exclusive priority 0 (stops LED flicker)
+    seq_irq_prioritize_leds();
+
     // ui before store: the loaded state includes UI settings
     seq_clock_init();
     seq_engine_init();
