@@ -8,12 +8,11 @@
 // Clock and transport. Two modes, switched automatically:
 //   - internal: the 1ms timer is divided down to 24 PPQN MIDI clock, which is
 //     sent to the outputs and drives the engine
-//   - external: whenever MIDI clock pulses are arriving (no START required),
-//     they own the timing - the internal clock is halted and the engine
-//     advances only on incoming pulses, so it can never drift against the
-//     master. Pulses are counted even while stopped, so the master's bar
-//     phase is always known. If the pulses stop for
-//     SEQ_EXT_CLOCK_TIMEOUT_MS, the internal clock takes over seamlessly.
+//   - external: whenever steady MIDI clock pulses arrive on a port (no START
+//     required), that port claims timing - the internal clock is halted and
+//     the engine advances only on that port's pulses, ignoring duplicate
+//     clocks on other ports. If the pulses stop for SEQ_EXT_CLOCK_TIMEOUT_MS,
+//     playback pauses cleanly and control returns to the internal clock.
 //
 // Transport semantics follow MIDI: START restarts from the top, STOP
 // pauses in place, CONTINUE resumes - honouring a received Song Position
@@ -46,6 +45,6 @@ u8 seq_clock_is_external(void);
 u8 seq_clock_is_armed(void);
 
 // feed MIDI input: realtime (0xF8/0xFA/0xFB/0xFC) and song position (0xF2)
-void seq_clock_midi_in(u8 status, u8 d1, u8 d2);
+void seq_clock_midi_in(u8 port, u8 status, u8 d1, u8 d2);
 
 #endif

@@ -43,5 +43,6 @@ void seq_ui_set_quantize(u8 ticks);
 // mode, bit1 = aftertouch), transpose (signed), channel, octave (signed)
 void seq_ui_get_note_setup(u8 *out);
 void seq_ui_set_note_setup(const u8 *in);
+void seq_ui_reset_note_setup(void);
 
 #endif

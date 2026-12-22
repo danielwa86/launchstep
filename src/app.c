@@ -41,53 +41,75 @@
 #include "app.h"
 
 #include "seq/config.h"
+#include "seq/irq.h"
 #include "seq/clock.h"
 #include "seq/engine.h"
 #include "seq/store.h"
 #include "seq/ui.h"
 
+static volatile u8 s_app_ready = 0;
+
 void app_init(const u16 *adc_raw)
 {
-    (void)adc_raw;
+    u32 irq = seq_irq_lock();
 
     // ui before store: the loaded state includes UI settings
     seq_clock_init();
     seq_engine_init();
+    seq_engine_seed_rng(adc_raw);
     seq_ui_init();
     seq_store_load();
+    s_app_ready = 1;
+
+    seq_irq_unlock(irq);
 }
 
 void app_timer_event()
 {
+    if (!s_app_ready)
+    {
+        return;
+    }
     seq_clock_ms();
     seq_ui_ms();
 }
 
 void app_surface_event(u8 type, u8 index, u8 value)
 {
+    u32 irq = seq_irq_lock();
+
     if (type == TYPESETUP)
     {
         seq_ui_setup_event(value);
-        return;
+    }
+    else
+    {
+        seq_ui_surface_event(index, value);
     }
 
-    seq_ui_surface_event(index, value);
+    seq_irq_unlock(irq);
 }
 
 void app_midi_event(u8 port, u8 status, u8 d1, u8 d2)
 {
-    (void)port;
+    u32 irq = seq_irq_lock();
 
-    // realtime transport/clock/SPP from any input drives external sync
-    seq_clock_midi_in(status, d1, d2);
+    // realtime transport/clock/SPP drives external sync (locked per port)
+    seq_clock_midi_in(port, status, d1, d2);
 
     // channel messages feed capture mode when it is armed
     seq_ui_midi_event(status, d1, d2);
+
+    seq_irq_unlock(irq);
 }
 
 void app_aftertouch_event(u8 index, u8 value)
 {
+    u32 irq = seq_irq_lock();
+
     seq_ui_aftertouch_event(index, value);
+
+    seq_irq_unlock(irq);
 }
 
 void app_sysex_event(u8 port, u8 *data, u16 count)

@@ -1,0 +1,35 @@
+# Build output and local toolchain
+/build/
+/toolchain/
+
+# Compiled / binary intermediates
+*.o
+*.d
+*.ko
+*.obj
+*.elf
+*.hex
+*.lib
+*.la
+*.lo
+*.dll
+*.so
+*.so.*
+*.dylib
+*.exe
+*.out
+*.app
+*.dSYM/
+
+# Python
+__pycache__/
+*.py[cod]
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+.project
+.cproject

@@ -64,6 +64,11 @@ static u16 s_hold_ms;
 static u16 s_now_ms;
 static u16 s_step_press_ms[SEQ_STEP_COUNT];
 
+// cached hold-edit indicators, refreshed at the start of each repaint sweep
+// so drum_color() / vel_color() stay O(1) per pad
+static u16 s_held_vel_mask;
+static u8 s_held_prob;
+
 static u8 hold_edit_active(void)
 {
     return s_held_steps && s_hold_ms >= SEQ_HOLD_MS;
@@ -141,12 +146,12 @@ static u8 note_setup_active(void)
 // The flash lasts a 16th, so its length follows the tempo.
 static u8 metro_state(void)
 {
-    if (!g_seq.playing)
+    if (!g_seq.playing || seq_engine_bar_parked())
     {
         return 0;
     }
 
-    u8 tick = seq_engine_bar_tick();
+    u8 tick = (u8)((seq_engine_bar_tick() + SEQ_BAR_TICKS - 1) % SEQ_BAR_TICKS);
     u8 beat = SEQ_BAR_TICKS / 4;
 
     if ((tick % beat) >= SEQ_TICKS_PER_STEP)
@@ -200,11 +205,12 @@ static u8 in_scale(u8 rel)
 static const u8 WHITE_KEYS[8] = {0, 2, 4, 5, 7, 9, 11, 0xFF};
 static const u8 BLACK_KEYS[8] = {0xFF, 1, 3, 0xFF, 6, 8, 10, 0xFF};
 
-// device mode: 8 gliding faders
+// device mode: 8 gliding faders (staggered one column per SEQ_FADER_STEP_MS)
 static u8 s_fader_cur[8];
 static u8 s_fader_target[8];
 static u8 s_fader_speed[8];         // CC units per update tick
 static u8 s_fader_ms;
+static u8 s_fader_col;
 
 // per-column fader colours: red, amber, yellow, green, cyan, blue,
 // purple, pink
@@ -214,18 +220,81 @@ static const seq_color_t FADER_COLORS[8] =
     { 0, 40, 40}, { 0, 10, 63}, {30,  0, 63}, {63,  0, 30},
 };
 
-// user mode: LED palette index per grid pad, addressed by pad index,
-// plus which pads are physically held (their ch16 note-offs must not be
-// lost across mode switches)
-static u8 s_user_led[100];
-static u8 s_user_held[100];
+// user mode: LED palette index per grid pad (0..63), plus a 64-bit mask of
+// physically held pads (their ch16 note-offs must not be lost across modes)
+static u8 s_user_led[64];
+static u8 s_user_held[8];
+
+static u8 user_held_get(u8 grid)
+{
+    return (u8)((s_user_held[grid >> 3] >> (grid & 7)) & 1);
+}
+
+static void user_held_set(u8 grid, u8 held)
+{
+    if (held)
+    {
+        s_user_held[grid >> 3] |= (u8)(1U << (grid & 7));
+    }
+    else
+    {
+        s_user_held[grid >> 3] &= (u8)~(1U << (grid & 7));
+    }
+}
+
+// polyphonic aftertouch pacing: last sent pressure (0xFF = none) and
+// per-pad cooldown counter (ms) so chords never flood DIN MIDI
+static u8 s_at_last_val[64];
+static u8 s_at_cool[64];
+static u8 s_at_cooling;
+
+static void reset_at_pad(u8 grid)
+{
+    s_at_last_val[grid] = 0xFF;
+    s_at_cool[grid] = 0;
+}
 
 // fill-rate buttons currently held (bitmask, one bit per rate)
 static u8 s_fill_btns;
 
-// approximation of the standard 128-colour Launchpad palette, built at
-// init (0 = off, 1..3 = greys/white, then hue groups)
-static u8 s_palette[128][3];
+// approximation of the standard 128-colour Launchpad palette in Flash
+// (0 = off, 1..3 = greys/white, 4..59 = 14 hue groups x 4 shades,
+// 60..127 = full-brightness hue sweep)
+static const u8 PALETTE[128][3] =
+{
+    { 0,  0,  0}, {15, 15, 15}, {35, 35, 35}, {63, 63, 63},
+    {63, 38, 38}, {63,  0,  0}, {25,  0,  0}, {10,  0,  0},
+    {63, 49, 38}, {63, 27,  0}, {25, 10,  0}, {10,  4,  0},
+    {63, 60, 38}, {63, 54,  0}, {25, 21,  0}, {10,  8,  0},
+    {56, 63, 38}, {46, 63,  0}, {18, 25,  0}, { 7, 10,  0},
+    {46, 63, 38}, {19, 63,  0}, { 7, 25,  0}, { 3, 10,  0},
+    {38, 63, 42}, { 0, 63,  9}, { 0, 25,  3}, { 0, 10,  1},
+    {38, 63, 53}, { 0, 63, 36}, { 0, 25, 14}, { 0, 10,  5},
+    {38, 63, 63}, { 0, 63, 63}, { 0, 25, 25}, { 0, 10, 10},
+    {38, 53, 63}, { 0, 37, 63}, { 0, 14, 25}, { 0,  5, 10},
+    {38, 42, 63}, { 0, 10, 63}, { 0,  3, 25}, { 0,  1, 10},
+    {46, 38, 63}, {18,  0, 63}, { 7,  0, 25}, { 2,  0, 10},
+    {56, 38, 63}, {45,  0, 63}, {17,  0, 25}, { 7,  0, 10},
+    {63, 38, 60}, {63,  0, 55}, {25,  0, 21}, {10,  0,  8},
+    {63, 38, 49}, {63,  0, 28}, {25,  0, 11}, {10,  0,  4},
+    {63,  0,  0}, {63,  6,  0}, {63, 11,  0}, {63, 16,  0},
+    {63, 23,  0}, {63, 28,  0}, {63, 33,  0}, {63, 39,  0},
+    {63, 45,  0}, {63, 50,  0}, {63, 55,  0}, {63, 61,  0},
+    {60, 63,  0}, {55, 63,  0}, {49, 63,  0}, {44, 63,  0},
+    {38, 63,  0}, {32, 63,  0}, {27, 63,  0}, {21, 63,  0},
+    {16, 63,  0}, {10, 63,  0}, { 5, 63,  0}, { 0, 63,  2},
+    { 0, 63,  8}, { 0, 63, 13}, { 0, 63, 18}, { 0, 63, 24},
+    { 0, 63, 30}, { 0, 63, 35}, { 0, 63, 40}, { 0, 63, 47},
+    { 0, 63, 52}, { 0, 63, 57}, { 0, 63, 63}, { 0, 58, 63},
+    { 0, 53, 63}, { 0, 48, 63}, { 0, 41, 63}, { 0, 36, 63},
+    { 0, 31, 63}, { 0, 25, 63}, { 0, 19, 63}, { 0, 14, 63},
+    { 0,  9, 63}, { 0,  3, 63}, { 4,  0, 63}, { 9,  0, 63},
+    {15,  0, 63}, {20,  0, 63}, {26,  0, 63}, {32,  0, 63},
+    {37,  0, 63}, {42,  0, 63}, {48,  0, 63}, {54,  0, 63},
+    {59,  0, 63}, {63,  0, 62}, {63,  0, 56}, {63,  0, 51},
+    {63,  0, 46}, {63,  0, 40}, {63,  0, 34}, {63,  0, 29},
+    {63,  0, 24}, {63,  0, 17}, {63,  0, 12}, {63,  0,  7},
+};
 
 // ____________________________________________________________________________
 //
@@ -254,6 +323,7 @@ static u8 s_drawn_metro;
 static u8 s_cap_track;
 static u8 s_cap_playing;
 static u8 s_cap_wraps_base;
+static u8 s_cap_wraps_needed;
 
 #define PADS_PER_TICK 10
 
@@ -270,66 +340,6 @@ static void plot(u8 index, u8 r, u8 g, u8 b)
     s[1] = g;
     s[2] = b;
     hal_plot_led(TYPEPAD, index, r, g, b);
-}
-
-// ____________________________________________________________________________
-//
-// Palette (h in degrees 0..359, s/v in 0..63)
-// ____________________________________________________________________________
-
-static void hsv_to_rgb(u16 h, u8 s, u8 v, u8 *r, u8 *g, u8 *b)
-{
-    u8 region = (u8)(h / 60);
-    u16 rem = h % 60;
-
-    u8 p = (u8)((u16)v * (63 - s) / 63);
-    u8 q = (u8)((u16)v * (63 - (u16)s * rem / 60) / 63);
-    u8 t = (u8)((u16)v * (63 - (u16)s * (60 - rem) / 60) / 63);
-
-    switch (region)
-    {
-        case 0:  *r = v; *g = t; *b = p; break;
-        case 1:  *r = q; *g = v; *b = p; break;
-        case 2:  *r = p; *g = v; *b = t; break;
-        case 3:  *r = p; *g = q; *b = v; break;
-        case 4:  *r = t; *g = p; *b = v; break;
-        default: *r = v; *g = p; *b = q; break;
-    }
-}
-
-static void build_palette(void)
-{
-    s_palette[0][0] = 0;  s_palette[0][1] = 0;  s_palette[0][2] = 0;
-    s_palette[1][0] = 15; s_palette[1][1] = 15; s_palette[1][2] = 15;
-    s_palette[2][0] = 35; s_palette[2][1] = 35; s_palette[2][2] = 35;
-    s_palette[3][0] = 63; s_palette[3][1] = 63; s_palette[3][2] = 63;
-
-    // 4..59: 14 hue groups of 4 shades (pale, bright, mid, dim)
-    for (u8 i = 4; i < 60; ++i)
-    {
-        u8 group = (u8)((i - 4) / 4);
-        u8 shade = (u8)((i - 4) % 4);
-        u16 hue = (u16)(group * 360 / 14);
-
-        switch (shade)
-        {
-            case 0:  hsv_to_rgb(hue, 25, 63, &s_palette[i][0],
-                                &s_palette[i][1], &s_palette[i][2]); break;
-            case 1:  hsv_to_rgb(hue, 63, 63, &s_palette[i][0],
-                                &s_palette[i][1], &s_palette[i][2]); break;
-            case 2:  hsv_to_rgb(hue, 63, 25, &s_palette[i][0],
-                                &s_palette[i][1], &s_palette[i][2]); break;
-            default: hsv_to_rgb(hue, 63, 10, &s_palette[i][0],
-                                &s_palette[i][1], &s_palette[i][2]); break;
-        }
-    }
-
-    // 60..127: a second full-brightness sweep of the hue wheel
-    for (u8 i = 60; i < 128; ++i)
-    {
-        hsv_to_rgb((u16)((i - 60) * 360 / 68), 63, 63,
-                   &s_palette[i][0], &s_palette[i][1], &s_palette[i][2]);
-    }
 }
 
 // ____________________________________________________________________________
@@ -356,15 +366,49 @@ static u8 velocity_level(u8 velocity)
     return velocity >> 3;                   // inverse, 0..15
 }
 
+static void refresh_hold_cache(void)
+{
+    s_held_vel_mask = 0;
+    s_held_prob = SEQ_PROB_MAX;
+
+    if (!hold_edit_active())
+    {
+        return;
+    }
+
+    u8 note = g_seq.track[s_selected_track].cursor_note;
+    u8 have_prob = 0;
+
+    for (u8 step = 0; step < SEQ_STEP_COUNT; ++step)
+    {
+        if (!(s_held_steps & (1UL << step)))
+        {
+            continue;
+        }
+
+        if (!have_prob)
+        {
+            s_held_prob = seq_engine_step_prob(s_selected_track, step, note);
+            have_prob = 1;
+        }
+
+        u8 velocity = seq_engine_note_velocity(s_selected_track, step, note);
+        if (velocity)
+        {
+            s_held_vel_mask |= (u16)(1U << velocity_level(velocity));
+        }
+    }
+}
+
 static void step_color(u8 step, u8 *r, u8 *g, u8 *b)
 {
     const seq_color_t *c = &TRACK_COLORS[s_selected_track];
     const seq_track_t *track = &g_seq.track[s_selected_track];
 
     // the playhead shows only while viewing the pattern that is sounding
-    if (g_seq.playing && step == seq_engine_track_pos(s_selected_track) &&
-        g_seq.track[s_selected_track].edit_pat ==
-        g_seq.track[s_selected_track].active_pat)
+    if (g_seq.playing && !seq_engine_is_parked(s_selected_track) &&
+        step == seq_engine_track_pos(s_selected_track) &&
+        track->edit_pat == track->active_pat)
     {
         *r = MAXLED; *g = MAXLED; *b = MAXLED;      // playhead
         return;
@@ -418,23 +462,11 @@ static void drum_color(u8 pad, u8 *r, u8 *g, u8 *b)
     // while steps are held, this 4x4 is a probability scale (1/16..16/16)
     if (hold_edit_active())
     {
-        u8 prob = SEQ_PROB_MAX;
-
-        for (u8 step = 0; step < SEQ_STEP_COUNT; ++step)
-        {
-            if (s_held_steps & (1UL << step))
-            {
-                prob = seq_engine_step_prob(s_selected_track, step,
-                                            track->cursor_note);
-                break;
-            }
-        }
-
-        if (pad + 1 == prob)
+        if (pad + 1 == s_held_prob)
         {
             *r = MAXLED; *g = MAXLED; *b = MAXLED;
         }
-        else if (pad + 1 < prob)
+        else if (pad + 1 < s_held_prob)
         {
             *r = 25; *g = 12;                       // filled: amber
         }
@@ -475,23 +507,12 @@ static void drum_color(u8 pad, u8 *r, u8 *g, u8 *b)
 static void vel_color(u8 level, u8 *r, u8 *g, u8 *b)
 {
     const seq_color_t *c = &TRACK_COLORS[s_selected_track];
-    const seq_track_t *track = &g_seq.track[s_selected_track];
 
     // while steps are held, show their current velocity in white
-    for (u8 step = 0; hold_edit_active() && step < SEQ_STEP_COUNT; ++step)
+    if (hold_edit_active() && (s_held_vel_mask & (1U << level)))
     {
-        if (!(s_held_steps & (1UL << step)))
-        {
-            continue;
-        }
-
-        u8 velocity = seq_engine_note_velocity(s_selected_track, step,
-                                               track->cursor_note);
-        if (velocity && velocity_level(velocity) == level)
-        {
-            *r = MAXLED; *g = MAXLED; *b = MAXLED;
-            return;
-        }
+        *r = MAXLED; *g = MAXLED; *b = MAXLED;
+        return;
     }
 
     if (s_current_velocity && level == velocity_level(s_current_velocity))
@@ -535,7 +556,7 @@ static void overlay_color(u8 index, u8 *r, u8 *g, u8 *b)
     {
         // playhead only while the viewed pattern is the sounding one -
         // otherwise it would freeze (no targeted repaint runs then)
-        if (g_seq.playing &&
+        if (g_seq.playing && !seq_engine_is_parked(s_selected_track) &&
             track->edit_pat == track->active_pat &&
             step == seq_engine_track_pos(s_selected_track))
         {
@@ -699,15 +720,26 @@ static void note_grid_color(u8 grid, u8 *r, u8 *g, u8 *b)
         return;
     }
 
+    if (s_note_scalemode)
+    {
+        u8 d = (u8)((grid / 8) * NOTE_SCALE_INTERVAL + (grid % 8));
+
+        if ((d % SCALE_LEN[s_note_scale]) == 0)
+        {
+            *r = 22; *b = 30;                       // root
+        }
+        else
+        {
+            *r = 3; *g = 3; *b = 6;                 // all pads in scale
+        }
+        return;
+    }
+
     u8 rel = (u8)(((note % 12) - s_note_root + 12) % 12);
 
     if (rel == 0)
     {
         *r = 22; *b = 30;                           // root
-    }
-    else if (s_note_scalemode)
-    {
-        *r = 3; *g = 3; *b = 6;                     // all pads in scale
     }
     else if (in_scale(rel))
     {
@@ -906,45 +938,46 @@ static void fader_grid_color(u8 grid, u8 *r, u8 *g, u8 *b)
     }
 }
 
-static void repaint_fader_column(u8 col);
-
-static void update_faders(void)
+static void repaint_fader_column(u8 col)
 {
-    for (u8 col = 0; col < 8; ++col)
+    for (u8 row = 0; row < 8; ++row)
     {
-        u8 cur = s_fader_cur[col];
-        u8 target = s_fader_target[col];
+        u8 grid = (u8)(row * 8 + col);
+        u8 r, g, b;
 
-        if (cur == target)
-        {
-            continue;
-        }
+        fader_grid_color(grid, &r, &g, &b);
+        plot(seq_grid_to_pad(grid), r, g, b);
+    }
+}
 
-        u8 speed = s_fader_speed[col] ? s_fader_speed[col] : 1;
+static void update_fader_col(u8 col)
+{
+    u8 cur = s_fader_cur[col];
+    u8 target = s_fader_target[col];
 
-        if (cur < target)
-        {
-            cur = (target - cur > speed) ? (u8)(cur + speed) : target;
-        }
-        else
-        {
-            cur = (cur - target > speed) ? (u8)(cur - speed) : target;
-        }
-        s_fader_cur[col] = cur;
+    if (cur == target)
+    {
+        return;
+    }
 
-#if SEQ_SEND_USB
-        hal_send_midi(SEQ_USB_PORT, CC | SEQ_CTRL_CHANNEL,
-                      SEQ_FADER_CC_BASE + col, cur);
-#endif
-#if SEQ_SEND_DIN
-        hal_send_midi(DINMIDI, CC | SEQ_CTRL_CHANNEL,
-                      SEQ_FADER_CC_BASE + col, cur);
-#endif
+    u8 speed = s_fader_speed[col] ? s_fader_speed[col] : 1;
 
-        if (s_mode == MODE_DEVICE)
-        {
-            repaint_fader_column(col);
-        }
+    if (cur < target)
+    {
+        cur = (target - cur > speed) ? (u8)(cur + speed) : target;
+    }
+    else
+    {
+        cur = (cur - target > speed) ? (u8)(cur - speed) : target;
+    }
+    s_fader_cur[col] = cur;
+
+    seq_engine_send_ctrl(CC | SEQ_CTRL_CHANNEL,
+                         (u8)(SEQ_FADER_CC_BASE + col), cur);
+
+    if (s_mode == MODE_DEVICE)
+    {
+        repaint_fader_column(col);
     }
 }
 
@@ -984,7 +1017,7 @@ static void target_color(u8 index, u8 *r, u8 *g, u8 *b)
 
             default:
             {
-                const u8 *p = s_palette[s_user_led[index] & 0x7F];
+                const u8 *p = PALETTE[s_user_led[grid] & 0x7F];
                 *r = p[0]; *g = p[1]; *b = p[2];
                 break;
             }
@@ -1237,14 +1270,6 @@ static void paint_pad(u8 index)
     plot(index, r, g, b);
 }
 
-static void repaint_fader_column(u8 col)
-{
-    for (u8 row = 0; row < 8; ++row)
-    {
-        paint_pad(seq_grid_to_pad((u8)(row * 8 + col)));
-    }
-}
-
 void seq_ui_init(void)
 {
     s_mode = MODE_SESSION;
@@ -1253,6 +1278,8 @@ void seq_ui_init(void)
     s_held_steps = 0;
     s_held_modified = 0;
     s_hold_ms = 0;
+    s_held_vel_mask = 0;
+    s_held_prob = SEQ_PROB_MAX;
     s_capture_armed = 0;
     s_capture_quantize = SEQ_QUANT_16TH;
     s_track_held = 0;
@@ -1288,23 +1315,22 @@ void seq_ui_init(void)
     for (u8 g = 0; g < 64; ++g)
     {
         s_note_held[g] = PAD_NOTE_NONE;
+        s_user_led[g] = 0;
+        s_at_last_val[g] = 0xFF;
+        s_at_cool[g] = 0;
     }
+    s_at_cooling = 0;
     for (u8 col = 0; col < 8; ++col)
     {
         s_fader_cur[col] = 0;
         s_fader_target[col] = 0;
         s_fader_speed[col] = 0;
+        s_user_held[col] = 0;
     }
     s_fader_ms = 0;
-    for (u8 i = 0; i < 100; ++i)
-    {
-        s_user_led[i] = 0;
-        s_user_held[i] = 0;
-    }
+    s_fader_col = 0;
     s_fill_btns = 0;
     s_now_ms = 0;
-
-    build_palette();
 
     // invalidate the shadow so the first repaint writes every LED
     for (u8 i = 0; i < 100; ++i)
@@ -1321,6 +1347,7 @@ void seq_ui_init(void)
     s_cap_track = 0;
     s_cap_playing = 0;
     s_cap_wraps_base = 0;
+    s_cap_wraps_needed = 1;
     s_paint_index = 100;
     s_dirty = 1;
 }
@@ -1337,20 +1364,41 @@ static void total_reset(void)
     seq_engine_init();
     seq_clock_set_bpm(SEQ_DEFAULT_BPM);
 
+    s_mode = MODE_SESSION;
+    s_mode_btn = 0xFF;
+    s_mode_hold_ms = 0;
+    s_mode_return = MODE_SESSION;
+
     s_selected_track = 0;
     s_current_velocity = SEQ_DEFAULT_VELOCITY;
     s_capture_quantize = SEQ_QUANT_16TH;
     s_capture_armed = 0;
-    s_note_octave = 0;
-    s_note_aftertouch = 1;
-    s_note_root = 0;
-    s_note_scale = 0;
-    s_note_scalemode = 0;
-    s_note_transpose = 0;
-    s_note_channel = 0;
-    s_note_setup_on = 0;
+    s_fill_btns = 0;
+    s_clear_held = 0;
+    s_clear_ms = 0;
+    s_clear_done = 0;
+    s_track_held = 0;
+    s_track_hold_ms = 0;
+    s_hold_ms = 0;
 
-    s_dirty = 1;
+    for (u8 col = 0; col < 8; ++col)
+    {
+        s_fader_cur[col] = 0;
+        s_fader_target[col] = 0;
+        s_fader_speed[col] = 0;
+    }
+    s_fader_ms = 0;
+    s_fader_col = 0;
+
+    for (u8 g = 0; g < 64; ++g)
+    {
+        s_user_led[g] = 0;
+        s_at_last_val[g] = 0xFF;
+        s_at_cool[g] = 0;
+    }
+    s_at_cooling = 0;
+
+    seq_ui_reset_note_setup();
 }
 
 void seq_ui_setup_event(u8 pressed)
@@ -1365,10 +1413,23 @@ void seq_ui_setup_event(u8 pressed)
             s_reset_done = 0;
             hal_plot_led(TYPESETUP, 0, 20, 0, 0);   // arming...
         }
+        else if (g_seq.playing)
+        {
+            // flash writes stall the MCU - refuse while transport runs
+            hal_plot_led(TYPESETUP, 0, MAXLED, 0, 0);
+        }
         else
         {
-            seq_store_save();
-            hal_plot_led(TYPESETUP, 0, 0, MAXLED, 0);
+            u8 dropped = seq_store_save();
+
+            if (dropped == 0)
+            {
+                hal_plot_led(TYPESETUP, 0, 0, MAXLED, 0);
+            }
+            else
+            {
+                hal_plot_led(TYPESETUP, 0, MAXLED, 25, 0);
+            }
         }
     }
     else
@@ -1397,13 +1458,36 @@ void seq_ui_ms(void)
         s_dirty = 1;
     }
 
-    // fills can end on their own at a bar line
+    // fills can end on their own at a bar line or when transport stops
+    if (!g_seq.playing && s_fill_btns)
+    {
+        s_fill_btns = 0;
+    }
+
     u8 fill = seq_engine_fill_rate();
 
     if (fill != s_drawn_fill)
     {
         s_drawn_fill = fill;
         s_dirty = 1;
+    }
+
+    // decrement per-pad aftertouch cooldowns only while any are active
+    if (s_at_cooling)
+    {
+        u8 any = 0;
+
+        for (u8 g = 0; g < 64; ++g)
+        {
+            if (s_at_cool[g])
+            {
+                if (--s_at_cool[g])
+                {
+                    any = 1;
+                }
+            }
+        }
+        s_at_cooling = any;
     }
 
     // the metronome flash repaints only the User button
@@ -1424,7 +1508,9 @@ void seq_ui_ms(void)
         s_dirty = 1;
     }
 
-    // hold-edit engages once step pads have been held long enough
+    // hold-edit engages once step pads have been held long enough; also mark
+    // any individually long-held step as modified so a 65.5s u16 wraparound
+    // on s_now_ms can never turn a held step back into a tap
     if (s_held_steps)
     {
         if (s_hold_ms < 0xFFFF)
@@ -1433,7 +1519,22 @@ void seq_ui_ms(void)
         }
         if (s_hold_ms == SEQ_HOLD_MS)
         {
+            refresh_hold_cache();
             s_dirty = 1;        // reveal the probability / velocity views
+        }
+
+        u32 pending = s_held_steps & ~s_held_modified;
+
+        for (u8 s = 0; pending && s < SEQ_STEP_COUNT; ++s)
+        {
+            u32 bit = 1UL << s;
+
+            if ((pending & bit) &&
+                (u16)(s_now_ms - s_step_press_ms[s]) >= SEQ_HOLD_MS)
+            {
+                s_held_modified |= bit;
+                pending &= ~bit;
+            }
         }
     }
     else if (s_hold_ms)
@@ -1522,17 +1623,32 @@ void seq_ui_ms(void)
     // length-1 patterns, restarts and chain switches)
     if (s_capture_armed)
     {
-        if (s_cap_track != s_selected_track ||
-            g_seq.playing != s_cap_playing)
+        if (s_cap_track != s_selected_track)
         {
-            // rebase on track switches and play-state edges
             s_cap_track = s_selected_track;
             s_cap_playing = g_seq.playing;
             s_cap_wraps_base = seq_engine_track_wraps(s_selected_track);
+            s_cap_wraps_needed = g_seq.playing ? 2 : 1;
+        }
+        else if (g_seq.playing != s_cap_playing)
+        {
+            if (g_seq.playing)
+            {
+                // stopped -> playing: keep s_cap_wraps_base captured while
+                // stopped so back-to-back START + 0xF8 never lose a wrap
+                s_cap_playing = 1;
+                s_cap_wraps_needed = 1;
+            }
+            else
+            {
+                s_cap_playing = 0;
+                s_cap_wraps_base = seq_engine_track_wraps(s_selected_track);
+                s_cap_wraps_needed = 1;
+            }
         }
         else if (g_seq.playing &&
                  (u8)(seq_engine_track_wraps(s_selected_track)
-                      - s_cap_wraps_base) >= 2)
+                      - s_cap_wraps_base) >= s_cap_wraps_needed)
         {
             s_capture_armed = 0;
             s_dirty = 1;
@@ -1541,7 +1657,8 @@ void seq_ui_ms(void)
 
     // follow the playhead by repainting just the two affected pads
     // (only while the viewed pattern is the sounding one)
-    u8 head = (g_seq.playing && s_mode == MODE_SESSION &&
+    u8 head = (g_seq.playing && !seq_engine_is_parked(s_selected_track) &&
+               s_mode == MODE_SESSION &&
                g_seq.track[s_selected_track].edit_pat ==
                g_seq.track[s_selected_track].active_pat)
             ? seq_engine_track_pos(s_selected_track) : 0xFF;
@@ -1561,27 +1678,29 @@ void seq_ui_ms(void)
         }
     }
 
-    // gliding faders
-    if (++s_fader_ms >= SEQ_FADER_UPDATE_MS)
+    // gliding faders: staggered one column per SEQ_FADER_STEP_MS
+    if (++s_fader_ms >= SEQ_FADER_STEP_MS)
     {
         s_fader_ms = 0;
-        update_faders();
+        update_fader_col(s_fader_col);
+        s_fader_col = (u8)((s_fader_col + 1) & 7);
     }
 
-    // sliced full repaint
+    // sliced full repaint (start immediately on the tick s_dirty is seen)
+    if (s_paint_index >= 100 && s_dirty)
+    {
+        s_dirty = 0;
+        s_paint_index = 0;
+        refresh_hold_cache();
+    }
     if (s_paint_index < 100)
     {
-        u8 end = s_paint_index + PADS_PER_TICK;
+        u8 end = (u8)(s_paint_index + PADS_PER_TICK);
 
         for (; s_paint_index < end && s_paint_index < 100; ++s_paint_index)
         {
             paint_pad(s_paint_index);
         }
-    }
-    else if (s_dirty)
-    {
-        s_dirty = 0;
-        s_paint_index = 0;
     }
 }
 
@@ -1637,6 +1756,19 @@ void seq_ui_set_note_setup(const u8 *in)
     s_dirty = 1;
 }
 
+void seq_ui_reset_note_setup(void)
+{
+    s_note_octave = 0;
+    s_note_aftertouch = 1;
+    s_note_root = 0;
+    s_note_scale = 0;
+    s_note_scalemode = 0;
+    s_note_transpose = 0;
+    s_note_channel = 0;
+    s_note_setup_on = 0;
+    s_dirty = 1;
+}
+
 u8 seq_ui_get_velocity(void)
 {
     return s_current_velocity;
@@ -1657,7 +1789,16 @@ void seq_ui_select_track(u8 track)
 {
     if (track < SEQ_TRACK_COUNT)
     {
+        if (track != s_selected_track)
+        {
+            s_held_steps = 0;
+            s_held_modified = 0;
+            s_hold_ms = 0;
+        }
         s_selected_track = track;
+        s_patpad = 0xFF;
+        s_patpad_done = 0;
+        s_dirty = 1;
     }
 }
 
@@ -1666,7 +1807,7 @@ void seq_ui_select_track(u8 track)
 // Capture
 // ____________________________________________________________________________
 
-static void capture_note(u8 note, u8 velocity)
+static void capture_note(u8 note, u8 velocity, u8 is_live)
 {
     if (!s_capture_armed || !g_seq.playing)
     {
@@ -1676,17 +1817,16 @@ static void capture_note(u8 note, u8 velocity)
     // land on the selected track's own grid, honouring its rate; capture
     // records into the playing pattern (or the next chained one when the
     // hit rounds forward past the pattern end)
-    u8 pattern, step, offset;
-
-    seq_engine_capture_pos(s_selected_track, s_capture_quantize,
-                           &pattern, &step, &offset);
-    seq_engine_capture_write(s_selected_track, pattern, step, note,
-                             velocity, offset);
+    seq_engine_capture_note(s_selected_track, s_capture_quantize,
+                            note, velocity, is_live);
     s_dirty = 1;
 }
 
 void seq_ui_midi_event(u8 status, u8 d1, u8 d2)
 {
+    d1 &= 0x7F;
+    d2 &= 0x7F;
+
     u8 type = status & 0xF0;
     u8 channel = status & 0x0F;
 
@@ -1696,9 +1836,11 @@ void seq_ui_midi_event(u8 status, u8 d1, u8 d2)
     {
         if (type == NOTEON || type == NOTEOFF)
         {
-            if (seq_pad_to_grid(d1) != SEQ_NO_PAD)
+            u8 grid = seq_pad_to_grid(d1);
+
+            if (grid != SEQ_NO_PAD)
             {
-                s_user_led[d1] = (type == NOTEON) ? d2 : 0;
+                s_user_led[grid] = (type == NOTEON) ? d2 : 0;
 
                 if (s_mode == MODE_USER)
                 {
@@ -1726,8 +1868,29 @@ void seq_ui_midi_event(u8 status, u8 d1, u8 d2)
     // (the sequencer imposes its own gate length)
     if (type == NOTEON && d2)
     {
-        capture_note(d1, d2);
+        capture_note(d1, d2, 0);
     }
+}
+
+static u8 at_should_send(u8 grid, u8 value)
+{
+    u8 last = s_at_last_val[grid];
+
+    if (value == 0)
+    {
+        return (u8)(last != 0xFF && last != 0);
+    }
+    if (s_at_cool[grid])
+    {
+        return 0;
+    }
+    if (last == 0xFF)
+    {
+        return 1;
+    }
+
+    u8 diff = (value > last) ? (u8)(value - last) : (u8)(last - value);
+    return (u8)(diff >= SEQ_AT_DELTA);
 }
 
 void seq_ui_aftertouch_event(u8 index, u8 value)
@@ -1739,10 +1902,16 @@ void seq_ui_aftertouch_event(u8 index, u8 value)
         return;
     }
 
+    value &= 0x7F;
+
     if (s_mode == MODE_NOTE)
     {
-        if (s_note_aftertouch && s_note_held[grid] != PAD_NOTE_NONE)
+        if (s_note_aftertouch && s_note_held[grid] != PAD_NOTE_NONE &&
+            at_should_send(grid, value))
         {
+            s_at_last_val[grid] = value;
+            s_at_cool[grid] = SEQ_AT_INTERVAL_MS;
+            s_at_cooling = 1;
             seq_engine_send_aftertouch(s_note_held_ch[grid],
                                        s_note_held[grid], value);
         }
@@ -1759,8 +1928,12 @@ void seq_ui_aftertouch_event(u8 index, u8 value)
 
         u8 drum = seq_pad_to_drum(index);
 
-        if (drum != SEQ_NO_PAD && s_pad_note[drum] != PAD_NOTE_NONE)
+        if (drum != SEQ_NO_PAD && s_pad_note[drum] != PAD_NOTE_NONE &&
+            at_should_send(grid, value))
         {
+            s_at_last_val[grid] = value;
+            s_at_cool[grid] = SEQ_AT_INTERVAL_MS;
+            s_at_cooling = 1;
             seq_engine_send_aftertouch(s_pad_channel[drum],
                                        s_pad_note[drum], value);
         }
@@ -1806,11 +1979,18 @@ static void step_event(u8 step, u8 value)
         }
         s_held_steps &= ~bit;
         s_held_modified &= ~bit;
+        if (!s_held_steps)
+        {
+            s_hold_ms = 0;
+        }
     }
 }
 
 static void drum_event(u8 pad, u8 value)
 {
+    u8 index = seq_drum_to_pad(pad);
+    u8 grid = seq_pad_to_grid(index);
+
     if (value)
     {
         s16 note = drum_pad_note(pad);
@@ -1828,11 +2008,13 @@ static void drum_event(u8 pad, u8 value)
         // with Shift held, the selection is silent - nothing is sent
         if (s_shift_held)
         {
+            paint_pad(index);
             return;
         }
 
         s_pad_note[pad] = (u8)note;
         s_pad_channel[pad] = track->channel;
+        reset_at_pad(grid);
 
         // fixed mode plays at the selected level; dynamic mode plays with
         // the strength of the hit
@@ -1849,12 +2031,15 @@ static void drum_event(u8 pad, u8 value)
         seq_engine_send_note(track->channel, (u8)note, velocity);
 
         // live step-record from the pads as well
-        capture_note((u8)note, velocity);
+        capture_note((u8)note, velocity, 1);
+        paint_pad(index);
     }
     else if (s_pad_note[pad] != PAD_NOTE_NONE)
     {
         seq_engine_send_note(s_pad_channel[pad], s_pad_note[pad], 0);
         s_pad_note[pad] = PAD_NOTE_NONE;
+        reset_at_pad(grid);
+        paint_pad(index);
     }
 }
 
@@ -1877,6 +2062,7 @@ static void vel_event(u8 level)
                 s_held_modified |= (1UL << step);
             }
         }
+        refresh_hold_cache();
         return;
     }
 
@@ -1909,6 +2095,7 @@ static void session_grid_event(u8 index, u8 value)
                 seq_engine_select_edit(s_selected_track, s_patpad);
             }
             s_patpad = 0xFF;
+            s_dirty = 1;
             return;
         }
 
@@ -1917,6 +2104,7 @@ static void session_grid_event(u8 index, u8 value)
         if (rstep != SEQ_NO_STEP)
         {
             step_event(rstep, 0);
+            s_dirty = 1;
             return;
         }
 
@@ -1928,6 +2116,8 @@ static void session_grid_event(u8 index, u8 value)
         }
         return;
     }
+
+    s_dirty = 1;
 
     // track button held: the grid sets that track's settings
     if (track_overlay_active())
@@ -1960,10 +2150,6 @@ static void session_grid_event(u8 index, u8 value)
         else if (grid < 24)                         // rows 2-3: channel
         {
             g_seq.track[s_selected_track].channel = (u8)(grid - 8);
-        }
-        else if (grid < 24 + SEQ_PATTERN_COUNT)     // row 4: chain
-        {
-            seq_engine_toggle_chain(s_selected_track, (u8)(grid - 24));
         }
         else if (grid >= 28 && grid < 32)           // row 4: gate
         {
@@ -1998,6 +2184,7 @@ static void session_grid_event(u8 index, u8 value)
                     s_held_modified |= (1UL << s);
                 }
             }
+            refresh_hold_cache();
             return;
         }
 
@@ -2018,6 +2205,19 @@ static void session_grid_event(u8 index, u8 value)
 // Note / device / user mode grid events
 // ____________________________________________________________________________
 
+static u8 note_still_held_elsewhere(u8 skip_grid, u8 ch, u8 note)
+{
+    for (u8 g = 0; g < 64; ++g)
+    {
+        if (g != skip_grid && s_note_held[g] == note &&
+            s_note_held_ch[g] == ch)
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static void note_grid_event(u8 grid, u8 value)
 {
     // releases always send their note-off, even with the settings page
@@ -2026,8 +2226,16 @@ static void note_grid_event(u8 grid, u8 value)
     {
         if (s_note_held[grid] != PAD_NOTE_NONE)
         {
-            seq_engine_send_note(s_note_held_ch[grid], s_note_held[grid], 0);
+            u8 note = s_note_held[grid];
+            u8 ch = s_note_held_ch[grid];
+
             s_note_held[grid] = PAD_NOTE_NONE;
+            reset_at_pad(grid);
+            if (!note_still_held_elsewhere(grid, ch, note))
+            {
+                seq_engine_send_note(ch, note, 0);
+            }
+            paint_pad(seq_grid_to_pad(grid));
         }
         return;
     }
@@ -2035,6 +2243,7 @@ static void note_grid_event(u8 grid, u8 value)
     if (note_setup_active())
     {
         note_setup_event(grid);
+        s_dirty = 1;
         return;
     }
 
@@ -2050,10 +2259,12 @@ static void note_grid_event(u8 grid, u8 value)
         // this does not change the sequencer's shown note lane
         s_note_held[grid] = (u8)note;
         s_note_held_ch[grid] = s_note_channel;
+        reset_at_pad(grid);
 
         u8 velocity = (value < SEQ_MIN_VELOCITY) ? SEQ_MIN_VELOCITY : value;
         seq_engine_send_note(s_note_channel, (u8)note, velocity);
-        capture_note((u8)note, velocity);
+        capture_note((u8)note, velocity, 1);
+        paint_pad(seq_grid_to_pad(grid));
     }
 }
 
@@ -2070,15 +2281,23 @@ static void fader_grid_event(u8 grid, u8 velocity)
 
 static void user_grid_event(u8 index, u8 value)
 {
+    u8 grid = seq_pad_to_grid(index);
+
+    if (grid == SEQ_NO_PAD)
+    {
+        return;
+    }
+
     if (value)
     {
-        s_user_held[index] = 1;
-        seq_engine_send_note(SEQ_CTRL_CHANNEL, index, value);
+        user_held_set(grid, 1);
+        seq_engine_send_ctrl(NOTEON | SEQ_CTRL_CHANNEL, index,
+                             (u8)(value & 0x7F));
     }
-    else
+    else if (user_held_get(grid))
     {
-        s_user_held[index] = 0;
-        seq_engine_send_note(SEQ_CTRL_CHANNEL, index, 0);
+        user_held_set(grid, 0);
+        seq_engine_send_ctrl(NOTEOFF | SEQ_CTRL_CHANNEL, index, 0);
     }
 }
 
@@ -2094,6 +2313,7 @@ static void flush_holds(void)
 {
     s_held_steps = 0;
     s_held_modified = 0;
+    s_hold_ms = 0;
 
     for (u8 pad = 0; pad < DRUM_PAD_COUNT; ++pad)
     {
@@ -2107,18 +2327,25 @@ static void flush_holds(void)
     {
         if (s_note_held[g] != PAD_NOTE_NONE)
         {
-            seq_engine_send_note(s_note_held_ch[g], s_note_held[g], 0);
+            u8 note = s_note_held[g];
+            u8 ch = s_note_held_ch[g];
+
             s_note_held[g] = PAD_NOTE_NONE;
+            if (!note_still_held_elsewhere(g, ch, note))
+            {
+                seq_engine_send_note(ch, note, 0);
+            }
         }
-    }
-    for (u8 i = 0; i < 100; ++i)
-    {
-        if (s_user_held[i])
+        if (user_held_get(g))
         {
-            seq_engine_send_note(SEQ_CTRL_CHANNEL, i, 0);
-            s_user_held[i] = 0;
+            seq_engine_send_ctrl(NOTEOFF | SEQ_CTRL_CHANNEL,
+                                 seq_grid_to_pad(g), 0);
+            user_held_set(g, 0);
         }
+        s_at_last_val[g] = 0xFF;
+        s_at_cool[g] = 0;
     }
+    s_at_cooling = 0;
 
     // and abandon any pattern-pad hold in progress
     s_patpad = 0xFF;
@@ -2127,9 +2354,6 @@ static void flush_holds(void)
 
 void seq_ui_surface_event(u8 index, u8 value)
 {
-    // any interaction may change what the surface shows
-    s_dirty = 1;
-
     u8 grid = seq_pad_to_grid(index);
 
     if (grid != SEQ_NO_PAD)
@@ -2166,17 +2390,33 @@ void seq_ui_surface_event(u8 index, u8 value)
         // fill "held" until the LAST finger lifts
         if (value)
         {
-            s_fill_btns |= (u8)(1 << fill);
+            if (!g_seq.playing)
+            {
+                return;
+            }
+            s_fill_btns |= (u8)(1U << fill);
             seq_engine_fill(FILL_RATES[fill], 1);
         }
         else
         {
-            s_fill_btns &= (u8)~(1 << fill);
+            s_fill_btns &= (u8)~(1U << fill);
             if (!s_fill_btns)
             {
                 seq_engine_fill(FILL_RATES[fill], 0);
             }
+            else if (seq_engine_fill_rate())
+            {
+                for (u8 k = 4; k > 0; --k)
+                {
+                    if (s_fill_btns & (1U << (k - 1)))
+                    {
+                        seq_engine_fill(FILL_RATES[k - 1], 1);
+                        break;
+                    }
+                }
+            }
         }
+        s_dirty = 1;
         return;
     }
 
@@ -2189,12 +2429,32 @@ void seq_ui_surface_event(u8 index, u8 value)
         if (value)
         {
             seq_ui_select_track(t);
-            s_track_held |= (u8)(1 << t);
+            s_track_held |= (u8)(1U << t);
         }
         else
         {
-            s_track_held &= (u8)~(1 << t);
+            s_track_held &= (u8)~(1U << t);
+            if (!s_track_held)
+            {
+                s_track_hold_ms = 0;
+                s_patpad = 0xFF;
+                s_patpad_done = 0;
+            }
+            else if (t == s_selected_track)
+            {
+                for (u8 k = 0; k < SEQ_TRACK_COUNT; ++k)
+                {
+                    if (s_track_held & (1U << k))
+                    {
+                        seq_ui_select_track(k);
+                        break;
+                    }
+                }
+                s_patpad = 0xFF;
+                s_patpad_done = 0;
+            }
         }
+        s_dirty = 1;
         return;
     }
 
@@ -2204,12 +2464,20 @@ void seq_ui_surface_event(u8 index, u8 value)
         s_clear_held = value ? 1 : 0;
         s_clear_ms = 0;
         s_clear_done = 0;
+        s_dirty = 1;
         return;
     }
 
     if (index == BTN_SHIFT)
     {
         s_shift_held = value ? 1 : 0;
+        if (!value && s_reset_held && !s_reset_done)
+        {
+            s_reset_held = 0;
+            s_reset_ms = 0;
+            hal_plot_led(TYPESETUP, 0, 0, 0, 0);
+        }
+        s_dirty = 1;
         return;
     }
 
@@ -2266,6 +2534,7 @@ void seq_ui_surface_event(u8 index, u8 value)
                 s_mode_hold_ms = 0;
                 s_note_setup_on = 0;        // mode switches close the page
             }
+            s_dirty = 1;
         }
         else if (index == s_mode_btn)
         {
@@ -2273,6 +2542,7 @@ void seq_ui_surface_event(u8 index, u8 value)
             {
                 flush_holds();
                 s_mode = s_mode_return;     // it was a momentary peek
+                s_dirty = 1;
             }
             s_mode_btn = 0xFF;
         }
@@ -2285,11 +2555,14 @@ void seq_ui_surface_event(u8 index, u8 value)
         return;
     }
 
+    s_dirty = 1;
+
     if (index >= BTN_MUTE_BASE && index < BTN_MUTE_BASE + SEQ_TRACK_COUNT)
     {
         u8 t = index - BTN_MUTE_BASE;
 
         g_seq.track[t].muted = !g_seq.track[t].muted;
+        seq_engine_mute_silence();
         return;
     }
 
@@ -2298,6 +2571,7 @@ void seq_ui_surface_event(u8 index, u8 value)
     if (solo != SEQ_NO_PAD)
     {
         g_seq.track[solo].solo = !g_seq.track[solo].solo;
+        seq_engine_mute_silence();
         return;
     }
 
@@ -2388,6 +2662,7 @@ void seq_ui_surface_event(u8 index, u8 value)
                 s_cap_track = s_selected_track;
                 s_cap_playing = g_seq.playing;
                 s_cap_wraps_base = seq_engine_track_wraps(s_selected_track);
+                s_cap_wraps_needed = g_seq.playing ? 2 : 1;
             }
             break;
 

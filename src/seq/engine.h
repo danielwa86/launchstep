@@ -65,6 +65,20 @@ extern const u8 SEQ_RATES[SEQ_RATE_COUNT];
 
 void seq_engine_init(void);
 
+// mix hardware ADC noise into the probability PRNG so power cycles differ
+void seq_engine_seed_rng(const u16 *adc_raw);
+
+// silence any tracks currently muted or excluded by an active solo
+void seq_engine_mute_silence(void);
+
+// nonzero while a track is parked right before step 0 / boundary-seek
+// (between start/seek and the first clock tick)
+u8 seq_engine_is_parked(u8 track);
+
+// nonzero while the global bar clock is parked after start/seek before
+// the first clock tick (used to gate the bar metronome LED)
+u8 seq_engine_bar_parked(void);
+
 // transport: start restarts from the top; pause freezes in place and
 // resume continues from there (MIDI STOP/CONTINUE semantics)
 void seq_engine_start(void);
@@ -147,6 +161,12 @@ void seq_engine_capture_pos(u8 track, u8 quant_ticks,
 void seq_engine_capture_write(u8 track, u8 pattern, u8 step, u8 note,
                               u8 velocity, u8 offset);
 
+// high-level capture: quantize and write a note onto the selected track's
+// playing grid; when is_live is nonzero and quantization rounds forward to
+// a future step/offset, suppresses the imminent double-trigger flam once
+void seq_engine_capture_note(u8 track, u8 quant_ticks, u8 note,
+                             u8 velocity, u8 is_live);
+
 // recompute the note_used bitmaps (after bulk-loading pattern data)
 void seq_engine_rebuild_note_usage(void);
 
@@ -168,5 +188,9 @@ void seq_engine_send_note(u8 channel, u8 note, u8 velocity);
 
 // send polyphonic aftertouch for a live note
 void seq_engine_send_aftertouch(u8 channel, u8 note, u8 pressure);
+
+// send a channel-16 control message (Device faders / User pads); respects
+// SEQ_SEND_USB and SEQ_CTRL_SEND_DIN
+void seq_engine_send_ctrl(u8 status, u8 d1, u8 d2);
 
 #endif
